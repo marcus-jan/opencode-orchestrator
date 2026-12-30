@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process"
+import { rename, rm } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 
-export type Exec = (file: string, args: string[]) => Promise<string>
+export type Exec = (file: string, args: string[], timeout?: number) => Promise<string>
 
-export const exec: Exec = (file, args) =>
+export const exec: Exec = (file, args, timeout = 120_000) =>
   new Promise((resolve, reject) =>
-    execFile(file, args, { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) =>
+    execFile(file, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) =>
       error
         ? reject(new Error(`${path.basename(file)} ${args[0]} ${args[1] ?? ""}: ${stderr.trim() || stdout.trim() || error.message}`))
         : resolve(stdout),
@@ -67,12 +68,11 @@ export function herdr(bin: string, hc: string) {
 export type Herdr = ReturnType<typeof herdr>
 
 /**
- * First candidate on origin (after a fetch). Workers always start from origin, never a stale local
+ * First candidate on origin (fetch first). Workers always start from origin, never a stale local
  * branch; only an explicitly requested base may also be a local ref.
  */
 export async function resolveBase(root: string, candidates: string[], explicit = false) {
   const git = (...args: string[]) => run("git", ["-C", root, ...args])
-  await git("fetch", "origin", "--quiet").catch(() => undefined)
   for (const base of candidates) {
     for (const ref of explicit ? [`origin/${base}`, base] : [`origin/${base}`]) {
       if (await git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`).then(() => true, () => false)) return ref
@@ -85,10 +85,11 @@ export async function resolveBase(root: string, candidates: string[], explicit =
  * Adds a worktree where the herdr app's "New worktree" puts it (<worktrees>/<repo>/<slug>): a new branch
  * off `base`, or the existing local branch checked out as is.
  */
-export async function createWorktree(root: string, branch: string, base: string | undefined) {
-  const checkout = path.join(runtime.worktrees, path.basename(root), worktreeSlug(branch))
+export async function createWorktree(root: string, branch: string, base: string | undefined, worktrees = runtime.worktrees) {
+  const checkout = path.join(worktrees, path.basename(root), worktreeSlug(branch))
   const args = base ? ["-b", branch, checkout, base] : [checkout, branch]
-  await run("git", ["-C", root, "worktree", "add", ...args])
+  // Parallel checkout roughly halves this on large repos.
+  await run("git", ["-c", "checkout.workers=4", "-C", root, "worktree", "add", ...args])
   return checkout
 }
 
@@ -105,8 +106,27 @@ export const isDirty = (checkout: string) =>
     () => false,
   )
 
-export const removeGitWorktree = (root: string, checkout: string, force: boolean) =>
-  run("git", ["-C", root, "worktree", "remove", ...(force ? ["--force"] : []), checkout])
+/**
+ * Removes a worktree. Deleting a large node_modules takes the better part of a minute, so it is moved
+ * aside first and deleted in the background; it goes back if git refuses to remove the worktree.
+ */
+export const removeGitWorktree = async (root: string, checkout: string, force: boolean) => {
+  const modules = path.join(checkout, "node_modules")
+  const aside = `${checkout}.removed-${Date.now()}`
+  const moved = await rename(modules, aside).then(() => true, () => false)
+  try {
+    await run("git", ["-C", root, "worktree", "remove", ...(force ? ["--force"] : []), checkout])
+  } catch (error) {
+    // Past its safety checks, git can still give up with "Directory not empty" after unregistering the
+    // worktree. Finish the deletion it started.
+    if (!/failed to delete/.test(String(error))) {
+      if (moved) await rename(aside, modules)
+      throw error
+    }
+    await rm(checkout, { recursive: true, force: true, maxRetries: 5 })
+  }
+  if (moved) void runtime.exec("rm", ["-rf", aside], 10 * 60_000).catch(() => undefined)
+}
 
 /**
  * Git facts for a directory: the main repo root, the checkout it sits in, its branch, and whether the

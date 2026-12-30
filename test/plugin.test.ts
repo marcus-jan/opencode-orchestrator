@@ -2,6 +2,7 @@ import { afterAll, afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { limits } from "../src/freshness"
 import { runtime } from "../src/herdr"
 import plugin, { parseOptions } from "../src/index"
 
@@ -17,7 +18,8 @@ mkdirSync(path.join(home, ".git", "gk"), { recursive: true })
 afterAll(() => rmSync(home, { recursive: true, force: true }))
 
 const real = { ...runtime }
-afterEach(() => void Object.assign(runtime, real))
+const realLimits = { ...limits }
+afterEach(() => void (Object.assign(runtime, real), Object.assign(limits, realLimits)))
 
 interface FakeSpace {
   name?: string
@@ -42,20 +44,35 @@ function fakeShell({ herdr = true } = {}) {
   const checkouts = new Map<string, { root: string; checkout: string; branch?: string }>()
   /** OpenCode session each space's terminal runs (`opencode --session`), by space id. */
   const panes = new Map<string, string>()
-  const state = { focused: "sporch", failClose: false }
+  const state = {
+    focused: "sporch",
+    failClose: false,
+    failFetch: false,
+    failDelete: false,
+    /** Branch of each repo's main checkout. */
+    branch: "feat/mine",
+    cow: { ok: true, lockfile_status: "matched" } as Record<string, unknown>,
+    refuseRemove: false,
+    /** Holds `pnpm install` open until resolved. */
+    install: Promise.resolve(),
+  }
   const refs: Record<string, string[]> = { web: ["origin/develop", "origin/master"], api: ["origin/main", "main"] }
   let next = 9
   runtime.worktrees = path.join(home, ".herdr")
-  runtime.exec = async (file, args) => {
+  runtime.exec = async (file, raw) => {
+    const args = raw[0] === "-c" ? raw.slice(2) : raw
     runs.push([path.basename(file), ...args])
+    if (file === "pnpm") return state.install.then(() => "")
+    if (path.basename(file) === "apfs-cow-deps") return JSON.stringify(state.cow)
     if (file === "git") {
       const repo = path.basename(args[1])
       const ref = args.at(-1)!
       const checkout = checkouts.get(args[1])
       if (args[2] === "rev-parse" && ref === "--show-toplevel") return checkout ? checkout.checkout : Promise.reject(new Error("not a git repo"))
       if (args[2] === "rev-parse" && ref === "--git-common-dir") return checkout ? path.join(checkout.root, ".git") : Promise.reject(new Error("not a git repo"))
-      if (args[2] === "branch" && ref === "--show-current") return checkout?.branch ?? ""
-      if (args[2] === "fetch") return ""
+      if (args[2] === "branch" && ref === "--show-current") return checkout?.branch ?? state.branch
+      if (args[2] === "fetch") return state.failFetch ? Promise.reject(new Error("git -C: no route to host")) : ""
+      if (args[2] === "merge") return ""
       if (args[2] === "status") return dirty.has(args[1]) ? " M file.ts\n" : ""
       if (args[2] === "worktree" && args[3] === "add") {
         const [dir, branch] = args[4] === "-b" ? [args[6], args[5]] : [args[4], args[5]]
@@ -65,6 +82,8 @@ function fakeShell({ herdr = true } = {}) {
       }
       if (ref.startsWith("refs/remotes/origin/") && pushed.has(ref.slice(20))) return "ok"
       if (ref.startsWith("refs/heads/") && branches.has(ref.slice(11))) return "ok"
+      if (args[2] === "worktree" && args[3] === "remove" && state.refuseRemove) throw new Error("fatal: cannot remove a locked working tree")
+      if (args[2] === "worktree" && args[3] === "remove" && state.failDelete) throw new Error(`error: failed to delete '${ref}': Directory not empty`)
       if (args[2] === "worktree" && args[3] === "remove") return void rmSync(ref, { recursive: true, force: true }), ""
       if (args[2] === "branch" && branches.delete(ref)) return ""
       if (ref.endsWith("^{commit}") && refs[repo]?.includes(ref.slice(0, -9))) return "ok"
@@ -116,7 +135,7 @@ function fakeContext(directory: string, options: Record<string, unknown> = {}) {
     return result(input)
   }
   const ctx = {
-    options: { herdr: "/bin/herdr-app", hc: "/bin/hc", ...options },
+    options: { herdr: "/bin/herdr-app", hc: "/bin/hc", cow: "/bin/apfs-cow-deps", ...options },
     location: { directory },
     storage: {
       get: async (key: string) => store.get(key),
@@ -193,7 +212,12 @@ test("parseOptions resolves defaults, validates types and ignores retired option
     herdr: expect.stringMatching(/\/\.local\/bin\/herdr-app$/),
     hc: expect.stringMatching(/\/\.local\/bin\/hc$/),
     model: undefined,
+    worktrees: undefined,
+    cow: expect.stringMatching(/\/\.local\/bin\/apfs-cow-deps$/),
+    prefetch: [],
   })
+  expect(() => parseOptions({ cow: true }, "/home")).toThrow('option "cow" must be a string or false')
+  expect(() => parseOptions({ prefetch: "web" }, "/home")).toThrow('option "prefetch" must be a list')
   expect(parseOptions({ herdr: "/opt/herdr-app", hc: "/opt/hc" }, "/home")).toMatchObject({ herdr: "/opt/herdr-app", hc: "/opt/hc" })
   expect(() => parseOptions({ hc: false }, "/home")).toThrow('option "hc" must be a string')
   expect(parseOptions({ notify: "yes", sweepSeconds: "x" }, "/home")).not.toHaveProperty("notify")
@@ -654,5 +678,132 @@ test("maps herdr CLI space ids to app spaces by folder, and drops the ones with 
   expect([workers.ses_a.space, workers.ses_b.space, workers.ses_d.space]).toEqual(["spold", "spidea", "spweb"])
   expect(workers.ses_c).not.toHaveProperty("space")
   expect((await tools.get("orchestrator_worker_list").execute({})).content).toMatch(/^- Gone Idea ses_c$/m)
+  await cleanup()
+})
+
+const web = path.join(home, "web")
+const count = (runs: string[][], ...parts: string[]) => runs.filter((r) => r.join(" ").includes(parts.join(" "))).length
+const message = (sessionID: string, type = "user") => ({ type: "session.inbox.enqueued", data: { sessionID, item: { type } } })
+
+test("messaging the orchestrator prefetches once, and a spawn reuses that fetch", async () => {
+  const runs = fakeShell()
+  const { tools, emit, cleanup } = await started({ prefetch: ["web"] })
+  expect(count(runs, "fetch")).toBe(0)
+  emit(message("ses_other"))
+  await settle()
+  emit(message("ses_1", "synthetic"))
+  await settle()
+  expect(count(runs, "fetch")).toBe(0)
+  emit(message("ses_1"))
+  await settle()
+  emit(message("ses_1"))
+  await settle()
+  await spawnLogin(tools)
+  expect(count(runs, "fetch")).toBe(1)
+  expect(count(runs, web, "fetch")).toBe(1)
+  await cleanup()
+})
+
+test("a failed fetch is reported by the spawn, retried by the next one, but not by every message", async () => {
+  const runs = fakeShell()
+  runs.state.failFetch = true
+  const { tools, emit, cleanup } = await started({ prefetch: ["web"] })
+  emit(message("ses_1"))
+  await settle()
+  emit(message("ses_1"))
+  await settle()
+  expect(count(runs, "fetch")).toBe(1)
+  const result = await spawnLogin(tools)
+  expect(count(runs, "fetch")).toBe(2)
+  expect(result.content).toContain("Could not fetch origin, so origin/develop may be out of date: git -C: no route to host")
+  expect(count(runs, "merge")).toBe(0)
+  await cleanup()
+})
+
+test("fast-forwards the main checkout only when it is clean and on the base branch", async () => {
+  for (const [branch, dirty, merges] of [["develop", false, 1], ["develop", true, 0], ["feat/mine", false, 0]] as const) {
+    const runs = fakeShell()
+    runs.state.branch = branch
+    if (dirty) runs.dirty.add(web)
+    const { emit, cleanup } = await started({ prefetch: ["web"] })
+    emit(message("ses_1"))
+    await settle()
+    expect(count(runs, web, "merge --ff-only --quiet origin/develop")).toBe(merges)
+    expect(count(runs, "pnpm")).toBe(0)
+    await cleanup()
+  }
+})
+
+test("a changed lockfile installs in the background; the worktree gets its dependencies afterwards", async () => {
+  const lock = path.join(web, "pnpm-lock.yaml")
+  mkdirSync(path.join(web, "node_modules", ".pnpm"), { recursive: true })
+  writeFileSync(lock, "new")
+  writeFileSync(path.join(web, "node_modules", ".pnpm", "lock.yaml"), "old")
+  const runs = fakeShell()
+  runs.state.branch = "develop"
+  limits.dependencies = 20
+  let finish = () => {}
+  runs.state.install = new Promise<void>((resolve) => (finish = resolve))
+  const { tools, calls, cleanup } = await started()
+  const result = await spawnLogin(tools)
+  expect(result.content).toContain("The main checkout is installing updated dependencies")
+  expect(calls.find((c) => c.input?.key === "orchestrator-origin")?.input.value).toContain("Dependencies: The main checkout is installing")
+  expect(count(runs, "pnpm --dir", web, "install --frozen-lockfile")).toBe(1)
+  expect(count(runs, "apfs-cow-deps")).toBe(0)
+  finish()
+  await settle()
+  expect(runs.filter((r) => r[0] === "apfs-cow-deps").map((r) => r[1])).toEqual(["warm", "--worktree"])
+  rmSync(lock)
+  rmSync(path.join(web, "node_modules"), { recursive: true })
+  await cleanup()
+})
+
+test("clones dependencies into the configured worktree folder and passes on a lockfile mismatch", async () => {
+  const runs = fakeShell()
+  runs.state.cow = { ok: true, lockfile_status: "diverged" }
+  const worktrees = path.join(home, ".trees")
+  const { tools, cleanup } = await started({ worktrees })
+  const result = await spawnLogin(tools)
+  const tree = path.join(worktrees, "web", "fix-ABC-1-login")
+  expect(runs).toContainEqual(["apfs-cow-deps", "--worktree", tree, "--primary", web, "--json"])
+  expect(result.content).toContain("run an install in this worktree")
+  await cleanup()
+
+  const off = fakeShell()
+  const without = await started({ cow: false })
+  await spawnLogin(without.tools)
+  expect(count(off, "apfs-cow-deps")).toBe(0)
+  await without.cleanup()
+})
+
+test("closing finishes a deletion git gave up on", async () => {
+  const shell = fakeShell()
+  const { tools, cleanup } = await started()
+  await spawnLogin(tools)
+  shell.state.failDelete = true
+  const result = await tools.get("orchestrator_worker_close").execute({ sessionID: "ses_2" })
+  expect(result.content).toContain("removed worktree.\nRemoved from the list.")
+  expect(existsSync(loginTree)).toBe(false)
+  await cleanup()
+})
+
+test("closing deletes node_modules in the background, and puts it back when git refuses", async () => {
+  const shell = fakeShell()
+  const { tools, cleanup } = await started()
+  await spawnLogin(tools)
+  const modules = path.join(loginTree, "node_modules")
+  mkdirSync(modules)
+  shell.state.refuseRemove = true
+  const refused = await tools.get("orchestrator_worker_close").execute({ sessionID: "ses_2" })
+  expect(refused.content).toContain("locked working tree")
+  expect(existsSync(modules)).toBe(true)
+  expect(shell.some((r) => r[0] === "rm")).toBe(false)
+
+  shell.state.refuseRemove = false
+  await tools.get("orchestrator_worker_close").execute({ sessionID: "ses_2" })
+  expect(existsSync(loginTree)).toBe(false)
+  const removed = shell.find((r) => r[0] === "rm")!
+  expect(removed[2]).toStartWith(`${loginTree}.removed-`)
+  expect(existsSync(removed[2])).toBe(true)
   await cleanup()
 })

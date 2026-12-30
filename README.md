@@ -18,10 +18,11 @@ Built to be the fixed destination for Scrawl/Hex captures: send a recording to t
       `branch` off `origin/develop` (`origin/master` for `hotfix/` branches; falls back to `master`/`main`
       when there's no `develop`; `base` overrides), never off a local branch or HEAD. An existing local
       branch is checked out as is. The worktree goes where the app's "New worktree" puts it
-      (`~/.herdr/worktrees/<repo>/<branch-slug>`) and opens as its own space named after the title,
+      (`<worktrees>/<repo>/<branch-slug>`) and opens as its own space named after the title,
       running `opencode --session <id>`; the sidebar shows it under the repo's space because its folder is
       a worktree of that repo. Focus goes back to the space you were in. `worktree: false` works in the
       checkout instead.
+      `node_modules` is cloned from the main checkout with `apfs-cow-deps` (see [Freshness](#freshness)).
     - **Other ideas** (no `project`): a new herdr space in `home`, running a fresh OpenCode session.
     - The orchestrator picks the title (space label) and branch name itself, following the repo's
       convention (`feat/`, `fix/`, `chore/`, `docs/`, `hotfix/`; Jira keys stay uppercase).
@@ -46,6 +47,22 @@ Built to be the fixed destination for Scrawl/Hex captures: send a recording to t
 
 Only the plugin instance whose location matches `home` is active. That way, installing the plugin globally doesn't create duplicate orchestrators.
 
+## Freshness
+
+There is no timer. Work happens only when you message the orchestrator or it spawns a worker:
+
+- A message to the orchestrator fetches the `prefetch` repos in the background. A spawn joins that fetch, or
+  fetches its own repo. Each repo is fetched at most once every 10 minutes; a spawn retries a failed fetch
+  and says so when origin can't be reached.
+- After a fetch, the repo's main checkout is fast-forwarded, only if it is clean and on its base branch
+  (`develop`, else `master`/`main`). If that leaves its pnpm install behind `pnpm-lock.yaml`,
+  `pnpm install --frozen-lockfile` runs there in the background. Other package managers are never run.
+- A new worktree gets `node_modules` through `apfs-cow-deps`, after any such install. The spawn waits up to
+  3 seconds for it, then leaves it to the background and tells the worker. Copy-on-write only works when
+  `worktrees` is on the same APFS volume as the repos.
+
+## Upgrading
+
 Upgrading from v0.2.x: on first load the stored list drops closed workers and every status field, and the pending update digest is deleted.
 
 Upgrading from v0.3.x: herdr CLI space ids (`w53`…) are mapped to app spaces by folder (the worker's worktree; idea spaces in `home` also need the same name as the worker) the first time the app is running, and dropped when nothing matches.
@@ -56,7 +73,7 @@ Upgrading from v0.3.x: herdr CLI space ids (`w53`…) are mapped to app spaces b
 // ~/.config/opencode/opencode.jsonc
 {
   "plugins": [
-    { "package": "github:marcus-jan/opencode-orchestrator#v0.4.0", "options": { "home": "/path/to/your/repos" } }
+    { "package": "github:marcus-jan/opencode-orchestrator#v0.5.0", "options": { "home": "/path/to/your/repos" } }
   ]
 }
 ```
@@ -68,6 +85,9 @@ Upgrading from v0.3.x: herdr CLI space ids (`w53`…) are mapped to app spaces b
 | `worktree` | `true`                 | Default to a fresh worktree for workers in a git project |
 | `herdr`  | `~/.local/bin/herdr-app` | herdr desktop app CLI used to open worker spaces; `false` keeps workers headless |
 | `hc`     | `~/.local/bin/hc`        | herdr-core CLI, used to find the space a joining session runs in |
+| `worktrees` | `~/.herdr/worktrees`  | Folder for new worktrees; put it on the same volume as the repos |
+| `cow`    | `~/.local/bin/apfs-cow-deps` | CLI that clones `node_modules` into new worktrees; skipped when missing or `false` |
+| `prefetch` | `[]`                   | Project folders under `home` to fetch when you message the orchestrator |
 | `model`  | the spawning session's model | Worker model as `providerID/modelID`. If it isn't available, workers use the spawning session's model (noted in the spawn result); with neither, the spawn fails instead of using OpenCode's free models |
 
 The v0.2 options `notify` and `sweepSeconds` are ignored.

@@ -13,6 +13,7 @@ import {
   removeGitWorktree,
   resolveBase,
 } from "./herdr"
+import { freshness } from "./freshness"
 import { findProjects, gitRoot, slug } from "./projects"
 import { board, checkoutOf, migrate, type Registry, type Worker } from "./registry"
 
@@ -35,6 +36,12 @@ export interface Options {
   herdr: string | false
   /** herdr-core CLI (`hc`), used to find the space a joining session runs in. */
   hc: string
+  /** Folder new worktrees go in (<worktrees>/<repo>/<slug>); copy-on-write needs it on the repos' volume. */
+  worktrees?: string
+  /** `apfs-cow-deps` CLI that clones node_modules into new worktrees, or false to skip it. */
+  cow: string | false
+  /** Projects under home fetched in the background when the user messages the orchestrator. */
+  prefetch: string[]
   /** Model for workers as "providerID/modelID"; defaults to the model of the session that spawns them. */
   model?: { providerID: string; id: string }
 }
@@ -51,6 +58,14 @@ export function parseOptions(raw: unknown, fallbackHome: string): Options {
   if (options.herdr !== undefined && options.herdr !== false && typeof options.herdr !== "string") {
     throw new Error(`${ID}: option "herdr" must be a string or false`)
   }
+  if (options.cow !== undefined && options.cow !== false && typeof options.cow !== "string") {
+    throw new Error(`${ID}: option "cow" must be a string or false`)
+  }
+  const prefetch = options.prefetch ?? []
+  if (!Array.isArray(prefetch) || prefetch.some((name) => typeof name !== "string")) {
+    throw new Error(`${ID}: option "prefetch" must be a list of project names`)
+  }
+  const worktrees = pick<string | undefined>("worktrees", "string", undefined)
   const model = pick<string | undefined>("model", "string", undefined)
   const slash = model?.indexOf("/") ?? -1
   if (model !== undefined && slash < 1) throw new Error(`${ID}: option "model" must look like "providerID/modelID"`)
@@ -61,6 +76,9 @@ export function parseOptions(raw: unknown, fallbackHome: string): Options {
     worktree: pick("worktree", "boolean", true),
     herdr: (options.herdr as string | false | undefined) ?? path.join(bin, "herdr-app"),
     hc: pick("hc", "string", path.join(bin, "hc")),
+    worktrees: worktrees && path.resolve(worktrees),
+    cow: (options.cow as string | false | undefined) ?? path.join(bin, "apfs-cow-deps"),
+    prefetch,
   }
 }
 
@@ -79,6 +97,8 @@ export interface Origin {
   base?: string
   directory: string
   space?: string
+  /** What the worker should know about its node_modules, when they are not simply in place. */
+  dependencies?: string
   spawned: string
   /** The session existed before and joined the orchestrator later. */
   joined?: boolean
@@ -96,6 +116,7 @@ export function origin(o: Origin): string {
     o.branch && `Branch: ${o.branch}${o.base ? ` off ${o.base}` : ""}`,
     `Working directory: ${o.directory}`,
     o.space && `Herdr space: ${o.space}`,
+    o.dependencies && `Dependencies: ${o.dependencies}`,
     "End your final message with one line: `Outcome: <what you did and what is left>`.",
   ]
     .filter(Boolean)
@@ -225,6 +246,7 @@ export default Plugin.define({
       return sessionID
     }
 
+    const fresh = freshness(options.cow, (text, error) => console.warn(`[${ID}]`, text, error))
     const mux = options.herdr ? herdr(options.herdr, options.hc) : undefined
 
     /**
@@ -515,6 +537,9 @@ export default Plugin.define({
           const wantTree = (input.worktree as boolean | undefined) ?? (options.worktree && !!root)
           if (wantTree && !root) throw new Error(`a worktree needs a git project; ${target} is not inside one`)
 
+          // Runs alongside the checks below; only a new branch waits for it.
+          const fetched = wantTree ? fresh.fetch(root!) : undefined
+
           // Checked before creating anything so a bad model doesn't leave an empty worktree behind.
           const { model, note } = await workerModel(context.sessionID, target)
           const useHerdr = !!mux && (await mux.available())
@@ -522,19 +547,26 @@ export default Plugin.define({
           let branch: string | undefined
           let base: string | undefined
           let existing = false
+          let warning = ""
           if (wantTree) {
             branch = str(input.branch, "branch", false) ?? `feat/${slug(title)}`
             existing = await branchExists(root!, branch)
             if (existing && !useHerdr) throw new Error(`branch "${branch}" already exists in ${root}`)
             const explicit = str(input.base, "base", false)
             const candidates = explicit ? [explicit] : branch.startsWith("hotfix/") ? ["master", "main"] : ["develop", "master", "main"]
-            if (!existing) base = await resolveBase(root!, candidates, !!explicit)
+            if (!existing) {
+              const failed = await fetched
+              base = await resolveBase(root!, candidates, !!explicit)
+              if (failed) warning += ` Could not fetch origin, so ${base} may be out of date: ${failed}`
+            }
           }
 
           let directory = target
           let checkout: string | undefined
+          let copied: Promise<string> | undefined
           if (useHerdr && branch) {
-            checkout = await createWorktree(root!, branch, base)
+            checkout = await createWorktree(root!, branch, base, options.worktrees)
+            copied = fresh.dependencies(root!, checkout)
             directory = path.join(checkout, path.relative(root!, target))
           }
 
@@ -555,13 +587,19 @@ export default Plugin.define({
           }
 
           let space: string | undefined
-          let warning = ""
+          let unopened = false
           if (useHerdr) {
             // Named after the title; the sidebar still nests a worktree space under its repo's space.
             space = await mux!
               .openSpace({ folder: checkout ?? directory, name: title, argv: ["opencode", "--session", session.id] })
-              .catch((error: unknown) => void (warning = ` Could not open a herdr space: ${String(error).replace(/^Error: /, "")}`))
+              .catch((error: unknown) => {
+                unopened = true
+                warning += ` Could not open a herdr space: ${String(error).replace(/^Error: /, "")}`
+                return undefined
+              })
           }
+          const dependencies = await copied
+          if (dependencies) warning += ` ${dependencies}`
 
           await enqueue(async () => {
             registry[session.id] = {
@@ -589,6 +627,7 @@ export default Plugin.define({
               base,
               directory,
               space,
+              dependencies,
               spawned: new Date().toISOString(),
             }),
           })
@@ -599,7 +638,7 @@ export default Plugin.define({
           const where = [
             branch && (existing ? `existing branch ${branch}` : `branch ${branch} off ${base}`),
             directory,
-            space ? `herdr space ${space}` : !options.herdr || warning ? undefined : "headless (herdr unavailable)",
+            space ? `herdr space ${space}` : !options.herdr || unopened ? undefined : "headless (herdr unavailable)",
           ].filter(Boolean)
           return { content: `Spawned worker "${title}" as ${session.id}: ${where.join(", ")}.${note}${warning}` }
         },
@@ -698,7 +737,7 @@ export default Plugin.define({
 
     void (async () => {
       try {
-        const types = ["session.metadata.updated", "session.deleted"] as const
+        const types = ["session.metadata.updated", "session.deleted", "session.inbox.enqueued"] as const
         for await (const event of ctx.event.subscribe({ types: [...types], signal: controller.signal })) {
           if (event.type === "session.deleted") {
             const data = event.data as { sessionID?: string }
@@ -707,6 +746,13 @@ export default Plugin.define({
               void enqueue(async () => {
                 if (orchestratorID === previous) await repin(previous)
               }).catch((error) => console.warn(`[${ID}]`, "failed to re-pin orchestrator", error))
+            }
+            continue
+          }
+          if (event.type === "session.inbox.enqueued") {
+            const data = event.data as { sessionID?: string; item?: { type?: string } }
+            if (data.sessionID && data.sessionID === orchestratorID && data.item?.type === "user") {
+              fresh.prefetch(options.prefetch.map((name) => path.resolve(options.home, name)))
             }
             continue
           }
